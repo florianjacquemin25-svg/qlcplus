@@ -90,6 +90,7 @@ add_library(${module_name}
     showmanager/efxitem.cpp showmanager/efxitem.h
     showmanager/headeritems.cpp showmanager/headeritems.h
     showmanager/multitrackview.cpp showmanager/multitrackview.h
+    showmanager/reapersync.cpp showmanager/reapersync.h
     showmanager/rgbmatrixitem.cpp showmanager/rgbmatrixitem.h
     showmanager/sequenceitem.cpp showmanager/sequenceitem.h
     showmanager/showeditor.cpp showmanager/showeditor.h showmanager/showeditor.ui
