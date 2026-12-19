@@ -118,6 +118,7 @@ private:
     QAction* m_copyAction;
     QAction* m_pasteAction;
     QAction* m_copyToAllAction;
+    QAction* m_linkAction;
     QAction* m_colorToolAction;
     QAction* m_positionToolAction;
     QAction* m_blindAction;
@@ -198,6 +199,29 @@ signals:
 private slots:
     void slotValueChanged(quint32 fxi, quint32 channel, uchar value);
     void slotChecked(quint32 fxi, quint32 channel, bool state);
+
+    /*********************************************************************
+     * Linked fixtures
+     *********************************************************************/
+private slots:
+    /** Enable/disable the linking of several fixtures: what is set on
+     *  one of them is applied to all the others */
+    void slotLinkToggled(bool enable);
+
+private:
+    /** Get the channel of a fixture matching the one of another fixture.
+     *  Returns QLCChannel::invalid() if there is none */
+    quint32 matchingChannel(Fixture *src, quint32 srcChannel, Fixture *dst) const;
+
+    /** Highlight the tabs of the linked fixtures */
+    void updateLinkedTabs();
+
+private:
+    /** IDs of the linked fixtures (empty when the link is off) */
+    QList<quint32> m_linkedFixtures;
+
+    /** True while values are being propagated, to avoid loops */
+    bool m_linkGuard;
 
     void slotGoToNextTab();
     void slotGoToPreviousTab();

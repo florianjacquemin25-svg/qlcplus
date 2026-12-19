@@ -18,6 +18,14 @@
 */
 
 #include <QTreeWidgetItem>
+#include <QDialogButtonBox>
+#include <QListWidget>
+#include <QPushButton>
+#include <QStringList>
+#include <QVBoxLayout>
+#include <QHBoxLayout>
+#include <QDialog>
+#include <QTabBar>
 #include <QColorDialog>
 #include <QTreeWidget>
 #include <QMessageBox>
@@ -78,6 +86,8 @@ SceneEditor::SceneEditor(QWidget* parent, Scene* scene, Doc* doc, bool applyValu
     , m_fixtureFirstTabIndex(1)
     , m_copyFromSelection(false)
 {
+    m_linkAction = NULL;
+    m_linkGuard = false;
     qDebug() << Q_FUNC_INFO;
 
     Q_ASSERT(doc != NULL);
@@ -190,6 +200,9 @@ void SceneEditor::init(bool applyValues)
                                 tr("Paste clipboard values to current fixture"), this);
     m_copyToAllAction = new QAction(QIcon(":/editcopyall.png"),
                                     tr("Copy current values to all fixtures"), this);
+    m_linkAction = new QAction(QIcon(":/fixture.png"),
+                               tr("Link fixtures: what you set on one of them is applied to the others"), this);
+    m_linkAction->setCheckable(true);
     m_colorToolAction = new QAction(QIcon(":/color.png"),
                                     tr("Color tool for CMY/RGB-capable fixtures"), this);
     m_positionToolAction = new QAction(QIcon(":/xypad.png"),
@@ -256,6 +269,8 @@ void SceneEditor::init(bool applyValues)
             this, SLOT(slotPaste()));
     connect(m_copyToAllAction, SIGNAL(triggered(bool)),
             this, SLOT(slotCopyToAll()));
+    connect(m_linkAction, SIGNAL(toggled(bool)),
+            this, SLOT(slotLinkToggled(bool)));
     connect(m_colorToolAction, SIGNAL(triggered(bool)),
             this, SLOT(slotColorTool()));
     connect(m_positionToolAction, SIGNAL(triggered(bool)),
@@ -285,6 +300,7 @@ void SceneEditor::init(bool applyValues)
     toolBar->addAction(m_copyAction);
     toolBar->addAction(m_pasteAction);
     toolBar->addAction(m_copyToAllAction);
+    toolBar->addAction(m_linkAction);
     toolBar->addSeparator();
     toolBar->addAction(m_colorToolAction);
     toolBar->addAction(m_positionToolAction);
@@ -992,6 +1008,7 @@ void SceneEditor::slotViewModeChanged(bool tabbed, bool applyValues)
     }
 
     m_scene->setUiStateValue(UI_STATE_TAB_MODE, tabbed ? UI_STATE_TABBED_FIXTURES : UI_STATE_ALL_FIXTURES);
+    updateLinkedTabs();
 
     if (m_tab->count() == 0)
     {
@@ -1545,6 +1562,8 @@ void SceneEditor::addFixtureTab(Fixture* fixture, quint32 channel)
 
 void SceneEditor::removeFixtureTab(quint32 fixtureID)
 {
+    m_linkedFixtures.removeAll(fixtureID);
+
     /* Start searching from the first fixture tab */
     for (int i = m_fixtureFirstTabIndex; i < m_tab->count(); i++)
     {
@@ -1602,6 +1621,31 @@ void SceneEditor::slotValueChanged(quint32 fxi, quint32 channel, uchar value)
 
     if (m_source != NULL)
         m_source->set(fxi, channel, value);
+
+    // Linked fixtures: apply the same value to the other ones
+    if (m_initFinished == true && m_linkGuard == false &&
+        m_linkedFixtures.count() > 1 && m_linkedFixtures.contains(fxi))
+    {
+        Fixture *src = m_doc->fixture(fxi);
+        if (src != NULL)
+        {
+            m_linkGuard = true;
+            foreach (quint32 id, m_linkedFixtures)
+            {
+                if (id == fxi)
+                    continue;
+                FixtureConsole *fc = m_consoleList.value(id, NULL);
+                Fixture *dst = m_doc->fixture(id);
+                if (fc == NULL || dst == NULL)
+                    continue;
+                quint32 dch = matchingChannel(src, channel, dst);
+                if (dch == QLCChannel::invalid())
+                    continue;
+                fc->setSceneValue(SceneValue(id, dch, value));
+            }
+            m_linkGuard = false;
+        }
+    }
 }
 
 void SceneEditor::slotChecked(quint32 fxi, quint32 channel, bool state)
@@ -1622,6 +1666,161 @@ void SceneEditor::slotChecked(quint32 fxi, quint32 channel, bool state)
             }
         }
     }
+
+    // Linked fixtures: disabling a channel disables it on the other ones.
+    // (enabling is propagated by the value that is emitted with it)
+    if (m_initFinished == true && m_linkGuard == false && state == false &&
+        m_linkedFixtures.count() > 1 && m_linkedFixtures.contains(fxi))
+    {
+        Fixture *src = m_doc->fixture(fxi);
+        if (src != NULL)
+        {
+            m_linkGuard = true;
+            foreach (quint32 id, m_linkedFixtures)
+            {
+                if (id == fxi)
+                    continue;
+                FixtureConsole *fc = m_consoleList.value(id, NULL);
+                Fixture *dst = m_doc->fixture(id);
+                if (fc == NULL || dst == NULL)
+                    continue;
+                quint32 dch = matchingChannel(src, channel, dst);
+                if (dch != QLCChannel::invalid())
+                    fc->setChecked(false, dch);
+            }
+            m_linkGuard = false;
+        }
+    }
+}
+
+/*****************************************************************************
+ * Linked fixtures
+ *****************************************************************************/
+
+quint32 SceneEditor::matchingChannel(Fixture *src, quint32 srcChannel, Fixture *dst) const
+{
+    const QLCChannel *sch = src->channel(srcChannel);
+    if (sch == NULL)
+        return QLCChannel::invalid();
+
+    // same index and same kind of channel (identical fixtures: always true)
+    const QLCChannel *same = dst->channel(srcChannel);
+    if (same != NULL && same->name() == sch->name() && same->group() == sch->group() &&
+        same->controlByte() == sch->controlByte())
+        return srcChannel;
+
+    // otherwise look for a channel with the same name and role
+    for (quint32 i = 0; i < dst->channels(); i++)
+    {
+        const QLCChannel *c = dst->channel(i);
+        if (c != NULL && c->name() == sch->name() && c->group() == sch->group() &&
+            c->controlByte() == sch->controlByte())
+            return i;
+    }
+
+    return QLCChannel::invalid();
+}
+
+void SceneEditor::updateLinkedTabs()
+{
+    for (int i = m_fixtureFirstTabIndex; i < m_tab->count(); i++)
+    {
+        FixtureConsole *fc = fixtureConsoleTab(i);
+        if (fc == NULL)
+            continue;
+        if (m_linkedFixtures.contains(fc->fixture()))
+            m_tab->tabBar()->setTabTextColor(i, QColor(255, 160, 0));
+        else
+            m_tab->tabBar()->setTabTextColor(i, QColor());
+    }
+}
+
+void SceneEditor::slotLinkToggled(bool enable)
+{
+    if (enable == false)
+    {
+        m_linkedFixtures.clear();
+        updateLinkedTabs();
+        return;
+    }
+
+    // collect the fixtures of this Scene (works in tabbed and "all fixtures" views)
+    QList<quint32> ids;
+    QStringList names;
+    QMapIterator<quint32, FixtureConsole *> mit(m_consoleList);
+    while (mit.hasNext())
+    {
+        mit.next();
+        Fixture *fxi = m_doc->fixture(mit.key());
+        if (fxi == NULL)
+            continue;
+        ids.append(mit.key());
+        names.append(fxi->name());
+    }
+
+    if (ids.count() < 2)
+    {
+        QMessageBox::information(this, tr("Link fixtures"),
+            tr("At least two fixtures are needed in this Scene."));
+        m_linkAction->blockSignals(true);
+        m_linkAction->setChecked(false);
+        m_linkAction->blockSignals(false);
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Link fixtures"));
+    QVBoxLayout *lay = new QVBoxLayout(&dialog);
+    lay->addWidget(new QLabel(tr("Select the fixtures to link.\n"
+        "Every value set on one of them is applied to the others.")));
+    QListWidget *list = new QListWidget(&dialog);
+    for (int i = 0; i < ids.count(); i++)
+    {
+        QListWidgetItem *item = new QListWidgetItem(names.at(i), list);
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        item->setCheckState(Qt::Checked);
+        item->setData(Qt::UserRole, ids.at(i));
+    }
+    lay->addWidget(list);
+    QHBoxLayout *btnLay = new QHBoxLayout;
+    QPushButton *allBtn = new QPushButton(tr("All"), &dialog);
+    QPushButton *noneBtn = new QPushButton(tr("None"), &dialog);
+    btnLay->addWidget(allBtn);
+    btnLay->addWidget(noneBtn);
+    btnLay->addStretch();
+    lay->addLayout(btnLay);
+    connect(allBtn, &QPushButton::clicked, [list]() {
+        for (int i = 0; i < list->count(); i++)
+            list->item(i)->setCheckState(Qt::Checked);
+    });
+    connect(noneBtn, &QPushButton::clicked, [list]() {
+        for (int i = 0; i < list->count(); i++)
+            list->item(i)->setCheckState(Qt::Unchecked);
+    });
+    QDialogButtonBox *box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(box, SIGNAL(accepted()), &dialog, SLOT(accept()));
+    connect(box, SIGNAL(rejected()), &dialog, SLOT(reject()));
+    lay->addWidget(box);
+
+    QList<quint32> chosen;
+    if (dialog.exec() == QDialog::Accepted)
+    {
+        for (int i = 0; i < list->count(); i++)
+            if (list->item(i)->checkState() == Qt::Checked)
+                chosen.append(list->item(i)->data(Qt::UserRole).toUInt());
+    }
+
+    if (chosen.count() < 2)
+    {
+        m_linkedFixtures.clear();
+        m_linkAction->blockSignals(true);
+        m_linkAction->setChecked(false);
+        m_linkAction->blockSignals(false);
+    }
+    else
+        m_linkedFixtures = chosen;
+
+    updateLinkedTabs();
 }
 
 void SceneEditor::slotGoToNextTab()
