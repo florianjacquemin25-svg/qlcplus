@@ -18,6 +18,8 @@
 */
 
 #include <QGraphicsSceneEvent>
+#include <QGraphicsScene>
+#include <QFontMetrics>
 #include <QApplication>
 #include <QPainter>
 #include <QDebug>
@@ -32,12 +34,14 @@ ShowItem::ShowItem(ShowFunction *function, QObject *)
     : m_color(100, 100, 100)
     , m_locked(false)
     , m_pressed(false)
+    , m_sharedCount(1)
     , m_width(50)
     , m_timeScale(3)
     , m_trackIdx(-1)
     , m_function(function)
     , m_alignToCursor(NULL)
     , m_lockAction(NULL)
+    , m_makeUniqueAction(NULL)
 {
     Q_ASSERT(function != NULL);
 
@@ -56,6 +60,9 @@ ShowItem::ShowItem(ShowFunction *function, QObject *)
     m_lockAction = new QAction(tr("Lock item"), this);
     connect(m_lockAction, SIGNAL(triggered()),
             this, SLOT(slotLockItemClicked()));
+    m_makeUniqueAction = new QAction(tr("Make independent (own copy)"), this);
+    connect(m_makeUniqueAction, SIGNAL(triggered()),
+            this, SLOT(slotMakeUniqueClicked()));
 }
 
 void ShowItem::updateTooltip()
@@ -87,7 +94,30 @@ QList<QAction *> ShowItem::getDefaultActions() const
     }
     actions.append(m_lockAction);
 
+    if (m_sharedCount > 1)
+        actions.append(m_makeUniqueAction);
+
     return actions;
+}
+
+void ShowItem::setSharedCount(int count)
+{
+    if (count < 1)
+        count = 1;
+    if (m_sharedCount == count)
+        return;
+    m_sharedCount = count;
+    update();
+}
+
+int ShowItem::sharedCount() const
+{
+    return m_sharedCount;
+}
+
+void ShowItem::slotMakeUniqueClicked()
+{
+    emit makeUniqueRequested(this);
 }
 
 void ShowItem::setTimeScale(int val)
@@ -225,11 +255,22 @@ void ShowItem::slotLockItemClicked()
 
 void ShowItem::mousePressEvent(QGraphicsSceneMouseEvent *event)
 {
+    // The base class handles the selection: a plain click selects only this
+    // item (unless it is already part of a multiple selection, which is then
+    // kept so that it can be dragged as a whole), Ctrl+click toggles it.
     QGraphicsItem::mousePressEvent(event);
     m_pos = this->pos();
     if (event->button() == Qt::LeftButton)
         m_pressed = true;
-    this->setSelected(true);
+
+    bool multi = (event->modifiers() & Qt::ControlModifier) != 0;
+    if (multi == false && isSelected() == false)
+    {
+        // e.g. right click on a non-selected item
+        if (scene() != NULL)
+            scene()->clearSelection();
+        setSelected(true);
+    }
 }
 
 void ShowItem::mouseReleaseEvent(QGraphicsSceneMouseEvent *event)
@@ -262,6 +303,8 @@ void ShowItem::contextMenuEvent(QGraphicsSceneContextMenuEvent *event)
         m_lockAction->setIcon(QIcon(":/lock.png"));
     }
     menu.addAction(m_lockAction);
+    if (m_sharedCount > 1)
+        menu.addAction(m_makeUniqueAction);
     menu.exec(QCursor::pos());
 }
 
@@ -300,6 +343,23 @@ void ShowItem::postPaint(QPainter *painter)
 
     if (m_locked)
         painter->drawPixmap(3, TRACK_HEIGHT >> 1, 24, 24, QIcon(":/lock.png").pixmap(24, 24));
+
+    if (m_sharedCount > 1)
+    {
+        // badge telling that this item shares its Function with other items
+        QString badge = QString("x%1").arg(m_sharedCount);
+        QFont badgeFont = m_font;
+        badgeFont.setPixelSize(11);
+        painter->setFont(badgeFont);
+        QFontMetrics fm(badgeFont);
+        int bw = fm.horizontalAdvance(badge) + 8;
+        QRect br(m_width - bw - 3, TRACK_HEIGHT - 24, bw, 16);
+        painter->setPen(QPen(Qt::white, 1));
+        painter->setBrush(QBrush(QColor(20, 20, 20, 190)));
+        painter->drawRoundedRect(br, 4, 4);
+        painter->drawText(br, Qt::AlignCenter, badge);
+        painter->setFont(m_font);
+    }
 
     if (m_pressed)
     {

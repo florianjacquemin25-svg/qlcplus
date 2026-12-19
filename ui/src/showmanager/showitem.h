@@ -72,6 +72,14 @@ protected:
     QList<QAction *> getDefaultActions() const;
 
 public:
+    /**
+     * @brief setSharedCount set how many items of the Show use the same
+     * Function of this item (1 = the Function is used only by this item)
+     */
+    void setSharedCount(int count);
+    int sharedCount() const;
+
+public:
 
     /**
      * @brief setTimeScale sets the item time scale as selected in the Show Manager
@@ -242,6 +250,9 @@ protected slots:
      */
     void slotLockItemClicked();
 
+    /** Slot called when the user requests to make this item independent */
+    void slotMakeUniqueClicked();
+
 signals:
     /**
      * @brief itemDropped signal emitted when the user drops and item after dragging it
@@ -253,6 +264,12 @@ signals:
      * Show Manager header cursor
      */
     void alignToCursor(ShowItem *);
+
+    /**
+     * @brief makeUniqueRequested signal emitted when the user asks to detach
+     * the item from the Function it shares with other items
+     */
+    void makeUniqueRequested(ShowItem *);
 
 protected:
     /**
@@ -287,6 +304,9 @@ protected:
     /** State flag that keeps if the item is pressed by mouse */
     bool m_pressed;
 
+    /** Number of items (including this one) using the same Function */
+    int m_sharedCount;
+
     /** Width of the item in pixels */
     int m_width;
 
@@ -305,6 +325,7 @@ protected:
     /** Contextual menu actions */
     QAction *m_alignToCursor;
     QAction *m_lockAction;
+    QAction *m_makeUniqueAction;
 };
 
 /** @} */
