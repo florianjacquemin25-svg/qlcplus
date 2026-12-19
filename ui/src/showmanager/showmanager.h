@@ -24,6 +24,8 @@
 #include <QWidget>
 #include <QList>
 #include <QElapsedTimer>
+#include <QColor>
+#include <QList>
 
 #include "multitrackview.h"
 #include "sequenceitem.h"
@@ -121,6 +123,16 @@ protected:
 private:
     bool checkOverlapping(quint32 startTime, quint32 duration);
 
+    /** Strict overlapping check on a given track (touching clips are allowed) */
+    bool trackOverlaps(Track *track, quint32 startTime, quint32 duration) const;
+
+    /** Paste the clips of the internal clip buffer, sharing their
+     *  Functions (no new Function is created).
+     *  Returns false only when the paste has not been handled and
+     *  the classic copy-based paste must be used instead */
+    bool pasteClips();
+
+
     QToolBar *m_toolbar;
     QComboBox *m_showsCombo;
     QLabel *m_timeLabel;
@@ -180,12 +192,33 @@ protected slots:
 
 protected:
     /** (Re)start the current Show at the given position, in ms */
-    void syncStartShowAt(quint32 ms);
+    /** Start 'show' at the given local position (in ms), switching the
+     *  displayed Show if needed */
+    void syncStartShowAt(Show *show, quint32 ms);
+    /** Display 'show' (stopping the previous one if it is running) */
+    bool syncSelectShow(Show *show);
+    /** Convert a REAPER position into a Show and a position inside that
+     *  Show, using the "start in REAPER" time configured for each Show.
+     *  Returns false if no Show applies to that position. */
+    bool syncResolve(quint32 reaperMs, Show **show, quint32 *localMs) const;
     quint32 syncApplyOffset(quint32 ms) const;
 
 private:
     ReaperSync *m_reaperSync;
     QElapsedTimer m_syncLastRestart;
+
+    /** Description of a clip stored by the Copy action */
+    struct ClipRef
+    {
+        quint32 functionID;
+        int trackIndex;
+        quint32 start;
+        quint32 duration;
+        QColor color;
+    };
+    QList<ClipRef> m_clipBuffer;
+    quint32 m_clipBufferShowID;
+    QAction *m_selectAllAction;
 
     /*********************************************************************
      * Time division
@@ -199,6 +232,9 @@ protected slots:
      *********************************************************************/
 protected slots:
     void slotViewClicked(QMouseEvent *event);
+    void slotSelectAll();
+    void slotRubberBandSelected();
+    void slotMakeUnique(ShowItem *item);
     void slotShowItemMoved(ShowItem *item, quint32 time, bool moved);
 
     void slotUpdateTime(quint32 msec_time);

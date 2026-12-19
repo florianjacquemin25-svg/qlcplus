@@ -24,6 +24,8 @@
 #include <QGraphicsScene>
 #include <QGraphicsView>
 #include <QSlider>
+#include <QRubberBand>
+#include <QPoint>
 #include <QWidget>
 
 #include "rgbmatrixitem.h"
@@ -94,6 +96,25 @@ public:
     /** get the selected Show item. If none, returns NULL */
     ShowItem *getSelectedItem() const;
 
+    /** get all the selected Show items (multiple selection) */
+    QList<ShowItem *> getSelectedItems() const;
+
+    /** select all the Show items of the view */
+    void selectAllItems();
+
+    /** select only the items related to the given ShowFunctions */
+    void selectShowFunctions(const QList<ShowFunction *> &list);
+
+    /** get all the Show items of the view */
+    QList<ShowItem *> items() const;
+
+    /** Delete the given Show items from the view and their
+     *  ShowFunctions from the tracks. The Functions are not deleted */
+    void deleteShowItems(const QList<ShowItem *> &list);
+
+    /** Update the "shared Function" badge of all the items */
+    void updateSharedCounts();
+
 private:
     /** Retrieve the index of the given Track.
      *  If trk is NULL, this function returns the currently
@@ -149,7 +170,15 @@ private:
     QList <ShowItem *>m_items;
     bool m_snapToGrid;
 
+    /** Rubber band selection state */
+    QRubberBand *m_rubberBand;
+    QPoint m_rbOrigin;
+    bool m_rbCandidate;
+    bool m_rbActive;
+
 public slots:
+    void mousePressEvent(QMouseEvent *e) override;
+    void mouseMoveEvent(QMouseEvent *e) override;
     void mouseReleaseEvent(QMouseEvent *e) override;
     void wheelEvent(QWheelEvent *event) override;
 
@@ -167,7 +196,9 @@ protected slots:
 
 signals:
     void showItemMoved(ShowItem *item, quint32 time, bool moved);
+    void makeUniqueRequested(ShowItem *item);
     void viewClicked(QMouseEvent * e);
+    void rubberBandSelected();
     void timeChanged(quint32 msec);
     void trackClicked(Track *track);
     void trackDoubleClicked(Track *track);

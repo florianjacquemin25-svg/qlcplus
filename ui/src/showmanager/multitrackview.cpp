@@ -23,6 +23,7 @@
 #include <QGraphicsView>
 #include <QMouseEvent>
 #include <QMessageBox>
+#include <QMap>
 #include <QScrollBar>
 #include <QSlider>
 #include <QDebug>
@@ -69,6 +70,9 @@ MultiTrackView::MultiTrackView(QWidget *parent) :
             this, SLOT(slotHeaderClicked(QGraphicsSceneMouseEvent *)));
     m_scene->addItem(m_header);
     m_snapToGrid = false;
+    m_rubberBand = new QRubberBand(QRubberBand::Rectangle, viewport());
+    m_rbCandidate = false;
+    m_rbActive = false;
 
     m_cursor = new ShowCursorItem(m_scene->height());
     m_cursor->setPos(TRACK_WIDTH, 0);
@@ -212,6 +216,8 @@ void MultiTrackView::setItemCommonProperties(ShowItem *item, ShowFunction *func,
             this, SLOT(slotItemMoved(QGraphicsSceneMouseEvent *, ShowItem *)));
     connect(item, SIGNAL(alignToCursor(ShowItem*)),
             this, SLOT(slotAlignToCursor(ShowItem*)));
+    connect(item, SIGNAL(makeUniqueRequested(ShowItem*)),
+            this, SIGNAL(makeUniqueRequested(ShowItem*)));
     m_scene->addItem(item);
     m_items.append(item);
     int new_scene_width = item->x() + item->getWidth();
@@ -412,6 +418,70 @@ ShowItem *MultiTrackView::getSelectedItem() const
     return NULL;
 }
 
+QList<ShowItem *> MultiTrackView::getSelectedItems() const
+{
+    QList<ShowItem *> list;
+    foreach (ShowItem *item, m_items)
+        if (item->isSelected())
+            list.append(item);
+
+    return list;
+}
+
+QList<ShowItem *> MultiTrackView::items() const
+{
+    return m_items;
+}
+
+void MultiTrackView::selectAllItems()
+{
+    foreach (ShowItem *item, m_items)
+        item->setSelected(true);
+}
+
+void MultiTrackView::selectShowFunctions(const QList<ShowFunction *> &list)
+{
+    foreach (ShowItem *item, m_items)
+        item->setSelected(list.contains(item->showFunction()));
+}
+
+void MultiTrackView::deleteShowItems(const QList<ShowItem *> &list)
+{
+    foreach (ShowItem *item, list)
+    {
+        if (m_items.contains(item) == false)
+            continue;
+
+        ShowFunction *sf = item->showFunction();
+        m_scene->removeItem(item);
+        m_items.removeOne(item);
+
+        foreach (TrackItem *trackItem, m_tracks)
+        {
+            Track *track = trackItem->getTrack();
+            if (track != NULL && track->showFunctions().contains(sf))
+            {
+                track->removeShowFunction(sf);
+                break;
+            }
+        }
+        // the item must not survive its ShowFunction
+        delete item;
+    }
+    updateSharedCounts();
+    m_scene->update();
+}
+
+void MultiTrackView::updateSharedCounts()
+{
+    QMap<quint32, int> counts;
+    foreach (ShowItem *item, m_items)
+        counts[item->functionID()]++;
+
+    foreach (ShowItem *item, m_items)
+        item->setSharedCount(counts.value(item->functionID(), 1));
+}
+
 quint32 MultiTrackView::getTimeFromCursor() const
 {
     quint32 s_time = (double)(m_cursor->x() - TRACK_WIDTH) *
@@ -473,8 +543,73 @@ void MultiTrackView::setSnapToGrid(bool enable)
         m_header->setHeight(HEADER_HEIGHT);
 }
 
+void MultiTrackView::mousePressEvent(QMouseEvent *e)
+{
+    m_rbCandidate = false;
+    m_rbActive = false;
+
+    if (e->button() == Qt::LeftButton)
+    {
+        QPointF sp = mapToScene(e->pos());
+        bool onItem = false;
+        foreach (QGraphicsItem *gi, QGraphicsView::items(e->pos()))
+        {
+            if (dynamic_cast<ShowItem *>(gi) != NULL)
+            {
+                onItem = true;
+                break;
+            }
+        }
+        // only the empty area of the timeline starts a rubber band
+        if (onItem == false && sp.x() > TRACK_WIDTH && sp.y() > HEADER_HEIGHT)
+        {
+            m_rbCandidate = true;
+            m_rbOrigin = e->pos();
+        }
+    }
+
+    QGraphicsView::mousePressEvent(e);
+}
+
+void MultiTrackView::mouseMoveEvent(QMouseEvent *e)
+{
+    if (m_rbCandidate && (e->buttons() & Qt::LeftButton))
+    {
+        if (m_rbActive == false &&
+            (e->pos() - m_rbOrigin).manhattanLength() >= 6)
+        {
+            m_rbActive = true;
+            m_rubberBand->show();
+        }
+        if (m_rbActive)
+        {
+            m_rubberBand->setGeometry(QRect(m_rbOrigin, e->pos()).normalized());
+            return;
+        }
+    }
+
+    QGraphicsView::mouseMoveEvent(e);
+}
+
 void MultiTrackView::mouseReleaseEvent(QMouseEvent * e)
 {
+    if (m_rbActive)
+    {
+        QRectF area = mapToScene(m_rubberBand->geometry()).boundingRect();
+        m_rubberBand->hide();
+        m_rbActive = false;
+        m_rbCandidate = false;
+
+        // without Ctrl the previous selection was already cleared by the press
+        foreach (ShowItem *item, m_items)
+            if (item->sceneBoundingRect().intersects(area))
+                item->setSelected(true);
+
+        emit rubberBandSelected();
+        return;
+    }
+    m_rbCandidate = false;
+
     if (getSelectedItem() == NULL)
     {
         // Don't handle positions at the left of QLC+ window
@@ -583,6 +718,7 @@ void MultiTrackView::slotItemMoved(QGraphicsSceneMouseEvent *event, ShowItem *it
     // align to the appropriate track
     bool moved = true;
     quint32 s_time = 0;
+    const quint32 oldStart = item->getStartTime();
     int trackNum = item->getTrackIndex();
     int ypos = HEADER_HEIGHT + 1 + (trackNum * TRACK_HEIGHT);
     int shift = qAbs(item->getDraggingPos().x() - item->x());
@@ -609,6 +745,43 @@ void MultiTrackView::slotItemMoved(QGraphicsSceneMouseEvent *event, ShowItem *it
     {
         item->setPos(item->x(), ypos);
         s_time = getTimeFromPosition(item->x() - 2);
+    }
+
+    // Multiple selection: the other selected items have been dragged
+    // graphically with this one, so they get the same time shift
+    QList<ShowItem *> group = getSelectedItems();
+    if (group.count() > 1 && group.contains(item))
+    {
+        qint64 delta = moved ? (qint64)s_time - (qint64)oldStart : 0;
+
+        // nobody can go before the timeline start
+        foreach (ShowItem *other, group)
+        {
+            if (other != item && other->isLocked())
+                continue;
+            qint64 st = other->getStartTime();
+            if (st + delta < 0)
+                delta = -st;
+        }
+
+        foreach (ShowItem *other, group)
+        {
+            // locked items stay where they are
+            if (other != item && other->isLocked())
+            {
+                other->setPos(getPositionFromTime(other->getStartTime()) + 2,
+                              HEADER_HEIGHT + 1 + (other->getTrackIndex() * TRACK_HEIGHT));
+                continue;
+            }
+
+            quint32 newStart = (quint32)((qint64)other->getStartTime() + delta);
+            if (other == item)
+                s_time = newStart;
+            else
+                other->setStartTime(newStart);
+            other->setPos(getPositionFromTime(newStart) + 2,
+                          HEADER_HEIGHT + 1 + (other->getTrackIndex() * TRACK_HEIGHT));
+        }
     }
 
     item->setStartTime(s_time);

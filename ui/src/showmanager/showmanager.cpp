@@ -18,8 +18,13 @@
 */
 
 #include <QInputDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QLineEdit>
+#include <QDialog>
 #include <QColorDialog>
 #include <QMessageBox>
+#include <climits>
 #include <QFileDialog>
 #include <QVBoxLayout>
 #include <QMouseEvent>
@@ -87,6 +92,8 @@ ShowManager::ShowManager(QWidget* parent, Doc* doc)
     , m_syncAction(NULL)
     , m_syncConfigAction(NULL)
     , m_reaperSync(NULL)
+    , m_clipBufferShowID(Function::invalidId())
+    , m_selectAllAction(NULL)
 {
     Q_ASSERT(s_instance == NULL);
     s_instance = this;
@@ -119,6 +126,10 @@ ShowManager::ShowManager(QWidget* parent, Doc* doc)
 
     connect(m_showview, SIGNAL(showItemMoved(ShowItem*,quint32,bool)),
             this, SLOT(slotShowItemMoved(ShowItem*,quint32,bool)));
+    connect(m_showview, SIGNAL(rubberBandSelected()),
+            this, SLOT(slotRubberBandSelected()));
+    connect(m_showview, SIGNAL(makeUniqueRequested(ShowItem*)),
+            this, SLOT(slotMakeUnique(ShowItem*)));
     connect(m_showview, SIGNAL(timeChanged(quint32)),
             this, SLOT(slotUpdateTime(quint32)));
     connect(m_showview, SIGNAL(trackClicked(Track*)),
@@ -223,7 +234,8 @@ void ShowManager::initActions()
 
     m_addAudioAction = new QAction(QIcon(":/audio.png"),
                                     tr("New &audio"), this);
-    m_addAudioAction->setShortcut(QKeySequence("CTRL+A"));
+    // CTRL+A is used to select all the items
+    m_addAudioAction->setShortcut(QKeySequence("CTRL+SHIFT+A"));
     connect(m_addAudioAction, SIGNAL(triggered(bool)),
             this, SLOT(slotAddAudio()));
 
@@ -234,6 +246,13 @@ void ShowManager::initActions()
             this, SLOT(slotAddVideo()));
 
     /* Edit actions */
+    m_selectAllAction = new QAction(tr("Select &all"), this);
+    m_selectAllAction->setShortcut(QKeySequence("CTRL+A"));
+    m_selectAllAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    connect(m_selectAllAction, SIGNAL(triggered(bool)),
+            this, SLOT(slotSelectAll()));
+    addAction(m_selectAllAction);
+
     m_copyAction = new QAction(QIcon(":/editcopy.png"),
                                 tr("&Copy"), this);
     m_copyAction->setShortcut(QKeySequence("CTRL+C"));
@@ -1015,19 +1034,226 @@ void ShowManager::slotAddVideo()
 
 void ShowManager::slotCopy()
 {
-    ShowItem *item = m_showview->getSelectedItem();
-    if (item != NULL)
-    {
-        Function* function = m_doc->function(item->functionID());
-        Q_ASSERT(function != NULL);
+    QList<ShowItem *> selection = m_showview->getSelectedItems();
+    if (selection.isEmpty() || m_show == NULL)
+        return;
 
-        m_doc->clipboard()->copyContent(m_show->id(), function);
-        m_pasteAction->setEnabled(true);
+    m_clipBuffer.clear();
+    foreach (ShowItem *item, selection)
+    {
+        Function *function = m_doc->function(item->functionID());
+        if (function == NULL)
+            continue;
+
+        ClipRef ref;
+        ref.functionID = function->id();
+        ref.trackIndex = item->getTrackIndex();
+        ref.start = item->getStartTime();
+        ref.duration = item->getDuration();
+        ref.color = item->showFunction()->color();
+        m_clipBuffer.append(ref);
     }
+
+    if (m_clipBuffer.isEmpty())
+        return;
+
+    m_clipBufferShowID = m_show->id();
+
+    // a single clip is also stored as a Function copy, used when
+    // it can't be pasted by sharing the original Function
+    if (m_clipBuffer.count() == 1)
+    {
+        Function* function = m_doc->function(m_clipBuffer.first().functionID);
+        if (function != NULL)
+            m_doc->clipboard()->copyContent(m_show->id(), function);
+    }
+    m_pasteAction->setEnabled(true);
+}
+
+bool ShowManager::trackOverlaps(Track *track, quint32 startTime, quint32 duration) const
+{
+    if (track == NULL)
+        return false;
+    if (duration == 0)
+        duration = 1;
+
+    foreach (ShowFunction *sf, track->showFunctions())
+    {
+        quint32 fst = sf->startTime();
+        quint32 fdur = sf->duration() == 0 ? 1 : sf->duration();
+        if (startTime < fst + fdur && fst < startTime + duration)
+            return true;
+    }
+    return false;
+}
+
+bool ShowManager::pasteClips()
+{
+    if (m_show == NULL)
+        return true;
+
+    const bool single = (m_clipBuffer.count() == 1);
+    const quint32 cursorTime = m_showview->getTimeFromCursor();
+    const QList<Track *> tracks = m_show->tracks();
+
+    quint32 baseStart = UINT_MAX;
+    foreach (const ClipRef &ref, m_clipBuffer)
+        baseStart = qMin(baseStart, ref.start);
+
+    struct Planned
+    {
+        Function *function;
+        Track *track;
+        quint32 start;
+        ClipRef ref;
+    };
+    QList<Planned> plan;
+
+    foreach (const ClipRef &ref, m_clipBuffer)
+    {
+        Function *f = m_doc->function(ref.functionID);
+        if (f == NULL)
+            continue; // the Function has been deleted in the meantime
+
+        Track *track = NULL;
+        if (single)
+        {
+            // sharing is only done inside the Show the clip comes from
+            if (m_clipBufferShowID != m_show->id())
+                return false;
+            track = m_currentTrack;
+        }
+        else
+        {
+            if (m_clipBufferShowID != m_show->id() ||
+                ref.trackIndex < 0 || ref.trackIndex >= tracks.count())
+            {
+                QMessageBox::warning(this, tr("Paste error"),
+                    tr("Several items can only be pasted in the Show they were copied from. Operation canceled."));
+                return true;
+            }
+            track = tracks.at(ref.trackIndex);
+        }
+
+        if (track == NULL)
+            return single ? false : true;
+
+        switch (f->type())
+        {
+            case Function::ChaserType:
+            case Function::AudioType:
+            case Function::RGBMatrixType:
+            case Function::EFXType:
+            case Function::VideoType:
+            break;
+            case Function::SequenceType:
+            {
+                Sequence *seq = qobject_cast<Sequence *>(f);
+                if (seq == NULL || seq->boundSceneID() != track->getSceneID())
+                {
+                    if (single)
+                        return false;
+                    QMessageBox::warning(this, tr("Paste error"),
+                        tr("Trying to paste on an incompatible Scene. Operation canceled."));
+                    return true;
+                }
+            }
+            break;
+            default:
+                if (single)
+                    return false;
+                QMessageBox::warning(this, tr("Paste error"),
+                    tr("This kind of item can't be pasted. Operation canceled."));
+                return true;
+        }
+
+        Planned p;
+        p.function = f;
+        p.track = track;
+        p.start = single ? cursorTime : cursorTime + (ref.start - baseStart);
+        p.ref = ref;
+        plan.append(p);
+    }
+
+    if (plan.isEmpty())
+    {
+        if (single)
+            return false;
+        QMessageBox::warning(this, tr("Paste error"),
+            tr("The copied items no longer exist. Operation canceled."));
+        return true;
+    }
+
+    // all-or-nothing: check every position before touching the Show
+    foreach (const Planned &p, plan)
+    {
+        quint32 dur = p.ref.duration != 0 ? p.ref.duration : p.function->totalDuration();
+        if (trackOverlaps(p.track, p.start, dur))
+        {
+            QMessageBox::warning(this, tr("Paste error"),
+                tr("Overlapping paste not allowed. Operation canceled."));
+            return true;
+        }
+    }
+
+    QList<ShowFunction *> created;
+    foreach (const Planned &p, plan)
+    {
+        ShowFunction *sf = p.track->createShowFunction(p.function->id());
+        sf->setStartTime(p.start);
+        if (p.ref.duration != 0)
+            sf->setDuration(p.ref.duration);
+        if (p.ref.color.isValid())
+            sf->setColor(p.ref.color);
+        created.append(sf);
+
+        switch (p.function->type())
+        {
+            case Function::ChaserType:
+            case Function::SequenceType:
+                m_showview->addSequence(qobject_cast<Chaser *>(p.function), p.track, sf);
+            break;
+            case Function::AudioType:
+                m_showview->addAudio(qobject_cast<Audio *>(p.function), p.track, sf);
+            break;
+            case Function::RGBMatrixType:
+                m_showview->addRGBMatrix(qobject_cast<RGBMatrix *>(p.function), p.track, sf);
+            break;
+            case Function::EFXType:
+                m_showview->addEFX(qobject_cast<EFX *>(p.function), p.track, sf);
+            break;
+            case Function::VideoType:
+                m_showview->addVideo(qobject_cast<Video *>(p.function), p.track, sf);
+            break;
+            default:
+            break;
+        }
+    }
+
+    m_showview->selectShowFunctions(created);
+    m_showview->updateSharedCounts();
+    m_showview->updateViewSize();
+
+    if (created.count() > 1)
+    {
+        showSceneEditor(NULL);
+        hideRightEditor();
+        m_colorAction->setEnabled(false);
+        m_lockAction->setEnabled(false);
+        m_timingsAction->setEnabled(false);
+    }
+    m_copyAction->setEnabled(true);
+    m_deleteAction->setEnabled(true);
+    m_doc->setModified();
+    return true;
 }
 
 void ShowManager::slotPaste()
 {
+    // Clips copied from this Show are pasted by sharing their Function
+    if (m_clipBuffer.isEmpty() == false && pasteClips() == true)
+        return;
+
     if (m_doc->clipboard()->hasFunction() == false)
         return;
 
@@ -1177,6 +1403,21 @@ void ShowManager::slotPaste()
 
 void ShowManager::slotDelete()
 {
+    QList<ShowItem *> selection = m_showview->getSelectedItems();
+    if (selection.count() > 1)
+    {
+        QString msg = tr("Do you want to DELETE %1 items?").arg(selection.count());
+        if (QMessageBox::question(this, tr("Delete Functions"), msg,
+                                  QMessageBox::Yes, QMessageBox::No) != QMessageBox::Yes)
+            return;
+
+        hideRightEditor();
+        showSceneEditor(NULL);
+        m_showview->deleteShowItems(selection);
+        m_doc->setModified();
+        return;
+    }
+
     // find out if we're deleting a show item or a track
     bool isTrack = true;
     ShowItem *selectedItem = m_showview->getSelectedItem();
@@ -1194,6 +1435,7 @@ void ShowManager::slotDelete()
                 hideRightEditor();
                 showSceneEditor(NULL);
                 m_currentTrack->removeShowFunction(selectedItem->showFunction());
+                m_showview->updateSharedCounts();
                 m_doc->setModified();
             }
         }
@@ -1316,27 +1558,136 @@ void ShowManager::slotSyncToggled(bool enable)
     }
 }
 
+// Per-Show start position inside the REAPER timeline (ms), keyed by Show ID.
+// Only Shows with such a value take part in the automatic Show selection.
+#define SETTINGS_SYNC_START "reapersync/start/"
+
+static QString syncFormatTime(quint32 ms)
+{
+    quint32 h = ms / 3600000;
+    quint32 m = (ms / 60000) % 60;
+    quint32 sec = (ms / 1000) % 60;
+    quint32 milli = ms % 1000;
+    return QString("%1%2:%3.%4")
+            .arg(h > 0 ? QString("%1:").arg(h) : QString())
+            .arg(h > 0 ? QString("%1").arg(m, 2, 10, QChar('0')) : QString("%1").arg(m))
+            .arg(sec, 2, 10, QChar('0'))
+            .arg(milli, 3, 10, QChar('0'));
+}
+
+/** Accepts "90", "1:30", "1:30.5", "0:01:30.250". Returns false if invalid */
+static bool syncParseTime(const QString &text, quint32 *ms)
+{
+    QString t = text.trimmed().replace(',', '.');
+    if (t.isEmpty())
+        return false;
+
+    QStringList parts = t.split(':');
+    if (parts.count() > 3)
+        return false;
+
+    double total = 0;
+    foreach (QString part, parts)
+    {
+        bool ok = false;
+        double v = part.toDouble(&ok);
+        if (ok == false || v < 0)
+            return false;
+        total = total * 60 + v;
+    }
+    if (total > 24 * 3600)
+        return false;
+
+    *ms = quint32(total * 1000.0 + 0.5);
+    return true;
+}
+
 void ShowManager::slotSyncConfig()
 {
     QSettings settings;
-    bool ok = false;
 
-    int port = QInputDialog::getInt(this, tr("Reaper Sync"),
-                                    tr("UDP port to listen on (set the same in REAPER):"),
-                                    settings.value(SETTINGS_SYNC_PORT, 7700).toInt(),
-                                    1024, 65535, 1, &ok);
-    if (ok == false)
-        return;
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Reaper Sync"));
+    QVBoxLayout *vbox = new QVBoxLayout(&dlg);
 
-    int offset = QInputDialog::getInt(this, tr("Reaper Sync"),
-                                      tr("Offset in milliseconds (positive = lights earlier, negative = later):"),
-                                      settings.value(SETTINGS_SYNC_OFFSET, 0).toInt(),
-                                      -2000, 2000, 5, &ok);
-    if (ok == false)
-        return;
+    QFormLayout *general = new QFormLayout();
+    QSpinBox *portSpin = new QSpinBox(&dlg);
+    portSpin->setRange(1024, 65535);
+    portSpin->setValue(settings.value(SETTINGS_SYNC_PORT, 7700).toInt());
+    general->addRow(tr("UDP port (same as in REAPER):"), portSpin);
 
-    settings.setValue(SETTINGS_SYNC_PORT, port);
-    settings.setValue(SETTINGS_SYNC_OFFSET, offset);
+    QSpinBox *offsetSpin = new QSpinBox(&dlg);
+    offsetSpin->setRange(-2000, 2000);
+    offsetSpin->setSingleStep(5);
+    offsetSpin->setSuffix(" ms");
+    offsetSpin->setValue(settings.value(SETTINGS_SYNC_OFFSET, 0).toInt());
+    general->addRow(tr("Offset (positive = lights earlier):"), offsetSpin);
+    vbox->addLayout(general);
+
+    QLabel *help = new QLabel(tr("Start of each Show in the REAPER timeline "
+                                 "(e.g. 3:25 or 0:03:25.500).\n"
+                                 "Leave every field empty to always drive the displayed Show from 0:00.\n"
+                                 "When filled in, the right Show is selected automatically."), &dlg);
+    help->setWordWrap(true);
+    vbox->addWidget(help);
+
+    QFormLayout *showsLayout = new QFormLayout();
+    QList<Function *> shows = m_doc->functionsByType(Function::ShowType);
+    QList<QLineEdit *> edits;
+    QList<quint32> ids;
+    foreach (Function *f, shows)
+    {
+        QLineEdit *edit = new QLineEdit(&dlg);
+        edit->setPlaceholderText(tr("not used"));
+        QString key = QString(SETTINGS_SYNC_START) + QString::number(f->id());
+        if (settings.contains(key))
+            edit->setText(syncFormatTime(settings.value(key).toUInt()));
+        showsLayout->addRow(f->name(), edit);
+        edits << edit;
+        ids << f->id();
+    }
+    vbox->addLayout(showsLayout);
+
+    QDialogButtonBox *box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    connect(box, SIGNAL(accepted()), &dlg, SLOT(accept()));
+    connect(box, SIGNAL(rejected()), &dlg, SLOT(reject()));
+    vbox->addWidget(box);
+
+    // keep asking until every filled-in time is valid
+    while (true)
+    {
+        if (dlg.exec() != QDialog::Accepted)
+            return;
+
+        bool valid = true;
+        for (int i = 0; i < edits.count(); i++)
+        {
+            quint32 ms;
+            if (edits.at(i)->text().trimmed().isEmpty() == false &&
+                syncParseTime(edits.at(i)->text(), &ms) == false)
+            {
+                valid = false;
+                edits.at(i)->setFocus();
+                QMessageBox::warning(&dlg, tr("Reaper Sync"),
+                                     tr("Invalid time: %1").arg(edits.at(i)->text()));
+                break;
+            }
+        }
+        if (valid)
+            break;
+    }
+
+    settings.setValue(SETTINGS_SYNC_PORT, portSpin->value());
+    settings.setValue(SETTINGS_SYNC_OFFSET, offsetSpin->value());
+    for (int i = 0; i < edits.count(); i++)
+    {
+        QString key = QString(SETTINGS_SYNC_START) + QString::number(ids.at(i));
+        quint32 ms;
+        if (syncParseTime(edits.at(i)->text(), &ms))
+            settings.setValue(key, ms);
+        else
+            settings.remove(key);
+    }
 
     // apply the new port right away if sync is active
     if (m_syncAction->isChecked())
@@ -1353,31 +1704,116 @@ quint32 ShowManager::syncApplyOffset(quint32 ms) const
     return v < 0 ? 0 : quint32(v);
 }
 
-void ShowManager::syncStartShowAt(quint32 ms)
+bool ShowManager::syncResolve(quint32 reaperMs, Show **show, quint32 *localMs) const
 {
-    if (m_show == NULL)
+    QSettings settings;
+    quint32 t = syncApplyOffset(reaperMs);
+
+    Show *best = NULL;
+    quint32 bestStart = 0;
+    bool anyConfigured = false;
+
+    foreach (Function *f, m_doc->functionsByType(Function::ShowType))
+    {
+        QString key = QString(SETTINGS_SYNC_START) + QString::number(f->id());
+        if (settings.contains(key) == false)
+            continue;
+
+        anyConfigured = true;
+        quint32 start = settings.value(key).toUInt();
+        if (start <= t && (best == NULL || start >= bestStart))
+        {
+            best = qobject_cast<Show *>(f);
+            bestStart = start;
+        }
+    }
+
+    if (anyConfigured == false)
+    {
+        // single-Show mode: drive the displayed Show from 0:00
+        if (m_show == NULL)
+            return false;
+        *show = m_show;
+        *localMs = t;
+        return true;
+    }
+
+    if (best == NULL)
+        return false;
+
+    *show = best;
+    *localMs = t - bestStart;
+    return true;
+}
+
+bool ShowManager::syncSelectShow(Show *show)
+{
+    if (show == NULL)
+        return false;
+    if (show == m_show)
+        return true;
+
+    int idx = m_showsCombo->findData(QVariant(show->id()));
+    if (idx < 0)
+        return false;
+
+    if (m_show != NULL)
+    {
+        if (m_show->isRunning())
+        {
+            m_show->stop(functionParent());
+            m_show->stopAndWait();
+        }
+        // a late "finished" or "stopped" notice of the previous Show must
+        // never act on the new one
+        disconnect(m_show, SIGNAL(timeChanged(quint32)), this, SLOT(slotUpdateTimeAndCursor(quint32)));
+        disconnect(m_show, SIGNAL(showFinished()), this, SLOT(slotStopPlayback()));
+        disconnect(m_show, SIGNAL(stopped(quint32)), this, SLOT(slotShowStopped()));
+    }
+
+    m_playAction->setIcon(QIcon(":/player_play.png"));
+    m_showsCombo->setCurrentIndex(idx);
+    return m_show == show;
+}
+
+void ShowManager::syncStartShowAt(Show *show, quint32 ms)
+{
+    if (show == NULL)
         return;
 
-    if (m_show->isRunning())
+    if (show != m_show && m_show != NULL && m_show->isRunning())
     {
         m_show->stop(functionParent());
         m_show->stopAndWait();
     }
 
+    if (show->isRunning())
+    {
+        show->stop(functionParent());
+        show->stopAndWait();
+    }
+
+    // start the lights first, then update the screen: switching the displayed
+    // Show rebuilds the timeline view, which must never delay the lights
     cursorMovedDuringPause = false;
-    m_show->start(m_doc->masterTimer(), functionParent(), ms);
-    m_playAction->setIcon(QIcon(":/player_pause.png"));
+    show->start(m_doc->masterTimer(), functionParent(), ms);
     m_syncLastRestart.restart();
+
+    if (show != m_show)
+        syncSelectShow(show);
+
+    m_playAction->setIcon(QIcon(":/player_pause.png"));
 }
 
 void ShowManager::slotReaperPlay(quint32 ms)
 {
-    if (m_showsCombo->count() == 0 || m_show == NULL)
+    Show *show = NULL;
+    quint32 local = 0;
+    if (syncResolve(ms, &show, &local) == false)
         return;
 
-    quint32 target = syncApplyOffset(ms);
-    if (target < m_show->totalDuration())
-        syncStartShowAt(target);
+    if (local < show->totalDuration())
+        syncStartShowAt(show, local);
 }
 
 void ShowManager::slotReaperStop()
@@ -1391,44 +1827,69 @@ void ShowManager::slotReaperStop()
 
 void ShowManager::slotReaperPosition(quint32 ms)
 {
-    if (m_show == NULL || m_reaperSync == NULL)
+    if (m_reaperSync == NULL)
         return;
 
-    quint32 target = syncApplyOffset(ms);
+    Show *show = NULL;
+    quint32 local = 0;
+    bool playing = m_reaperSync->isPlaying();
+
+    if (syncResolve(ms, &show, &local) == false)
+    {
+        // before the first Show: nothing must be playing
+        if (playing && m_show != NULL && m_show->isRunning())
+            slotReaperStop();
+        return;
+    }
+
+    if (show != m_show)
+    {
+        // REAPER entered another song
+        if (playing)
+        {
+            if (local < show->totalDuration())
+                syncStartShowAt(show, local);
+            else if (m_show != NULL && m_show->isRunning())
+                slotReaperStop();
+        }
+        else if (syncSelectShow(show))
+            m_showview->moveCursor(local);
+        return;
+    }
 
     if (m_show->isRunning() == false)
     {
-        if (m_reaperSync->isPlaying())
+        if (playing)
         {
             // REAPER plays but the show is not running (e.g. the play
             // message was missed): join in. Never when the position is past
             // the end of the Show (it would stop immediately and be
             // restarted at every message), and never faster than once a second
-            if (target < m_show->totalDuration() &&
+            if (local < m_show->totalDuration() &&
                 (m_syncLastRestart.isValid() == false ||
                  m_syncLastRestart.elapsed() > 1000))
-                syncStartShowAt(target);
+                syncStartShowAt(m_show, local);
         }
         else
         {
             // keep the cursor aligned, so that a manual Play starts at the
             // same place as REAPER
-            m_showview->moveCursor(target);
+            m_showview->moveCursor(local);
         }
         return;
     }
 
-    if (m_reaperSync->isPlaying() == false)
+    if (playing == false)
         return;
 
     quint32 current = m_showview->getTimeFromCursor();
-    quint32 diff = current > target ? current - target : target - current;
+    quint32 diff = current > local ? current - local : local - current;
 
-    if (diff > SYNC_DRIFT_THRESHOLD_MS && target < m_show->totalDuration() &&
+    if (diff > SYNC_DRIFT_THRESHOLD_MS && local < m_show->totalDuration() &&
         (m_syncLastRestart.isValid() == false ||
          m_syncLastRestart.elapsed() > SYNC_MIN_RESTART_INTERVAL_MS))
     {
-        syncStartShowAt(target);
+        syncStartShowAt(m_show, local);
     }
 }
 
@@ -1469,10 +1930,111 @@ void ShowManager::slotViewClicked(QMouseEvent *event)
         m_deleteAction->setEnabled(false);
 }
 
+void ShowManager::slotSelectAll()
+{
+    if (m_show == NULL)
+        return;
+
+    m_showview->selectAllItems();
+    int count = m_showview->getSelectedItems().count();
+    if (count == 0)
+        return;
+
+    if (count > 1)
+    {
+        showSceneEditor(NULL);
+        hideRightEditor();
+        m_colorAction->setEnabled(false);
+        m_lockAction->setEnabled(false);
+        m_timingsAction->setEnabled(false);
+    }
+    m_copyAction->setEnabled(true);
+    m_deleteAction->setEnabled(true);
+}
+
+void ShowManager::slotRubberBandSelected()
+{
+    QList<ShowItem *> selection = m_showview->getSelectedItems();
+    if (selection.isEmpty())
+    {
+        slotViewClicked(NULL);
+        return;
+    }
+    if (selection.count() == 1)
+    {
+        slotShowItemMoved(selection.first(), selection.first()->getStartTime(), false);
+        return;
+    }
+
+    showSceneEditor(NULL);
+    hideRightEditor();
+    m_colorAction->setEnabled(false);
+    m_lockAction->setEnabled(false);
+    m_timingsAction->setEnabled(false);
+    m_copyAction->setEnabled(true);
+    m_deleteAction->setEnabled(true);
+    m_showview->setFocus();
+}
+
+void ShowManager::slotMakeUnique(ShowItem *item)
+{
+    if (item == NULL || m_show == NULL)
+        return;
+
+    ShowFunction *sf = item->showFunction();
+    Function *f = m_doc->function(item->functionID());
+    if (sf == NULL || f == NULL)
+        return;
+
+    Function *copy = f->createCopy(m_doc, true);
+    if (copy == NULL)
+        return;
+    copy->setName(tr("Copy of %1").arg(f->name()));
+
+    sf->setFunctionID(copy->id());
+    m_doc->setModified();
+
+    // rebuild the view, so that the item is bound to its own Function
+    hideRightEditor();
+    showSceneEditor(NULL);
+    updateMultiTrackView();
+}
+
 void ShowManager::slotShowItemMoved(ShowItem *item, quint32 time, bool moved)
 {
     if (item == NULL)
         return;
+
+    // Multiple selection (or last item deselected with Ctrl+click):
+    // no editor is shown, items have only been moved
+    QList<ShowItem *> selection = m_showview->getSelectedItems();
+    if (selection.isEmpty())
+    {
+        slotViewClicked(NULL);
+        return;
+    }
+    if (selection.count() > 1)
+    {
+        showSceneEditor(NULL);
+        hideRightEditor();
+        m_colorAction->setEnabled(false);
+        m_lockAction->setEnabled(false);
+        m_timingsAction->setEnabled(false);
+        m_copyAction->setEnabled(true);
+        m_deleteAction->setEnabled(true);
+        if (moved == true)
+            m_doc->setModified();
+        return;
+    }
+
+    // Ctrl+click on an item that has just been deselected: the remaining
+    // selected item is the one to work with
+    if (item->isSelected() == false)
+    {
+        item = selection.first();
+        time = item->getStartTime();
+        moved = false;
+    }
 
     quint32 fid = item->functionID();
     Function *f = m_doc->function(fid);
@@ -1541,6 +2103,10 @@ void ShowManager::slotShowItemMoved(ShowItem *item, quint32 time, bool moved)
     else
         m_lockAction->setIcon(QIcon(":/unlock.png"));
     m_timingsAction->setEnabled(true);
+
+    // keep the keyboard on the timeline, so that Ctrl+C, Ctrl+V, Delete
+    // and Ctrl+A act on the clips and not on the editor fields
+    m_showview->setFocus();
 
     if (moved == true)
         m_doc->setModified();
@@ -1730,6 +2296,7 @@ void ShowManager::slotStepSelectionChanged(int index)
 
 void ShowManager::slotDocClearing()
 {
+    m_clipBuffer.clear();
     m_showsCombo->clear();
 
     if (m_showview != NULL)
@@ -1847,9 +2414,9 @@ void ShowManager::updateMultiTrackView()
     m_timeDivisionCombo->setCurrentIndex(tIdx);
 
     connect(m_bpmField, SIGNAL(valueChanged(int)), this, SLOT(slotBPMValueChanged(int)));
-    connect(m_show, SIGNAL(timeChanged(quint32)), this, SLOT(slotUpdateTimeAndCursor(quint32)));
-    connect(m_show, SIGNAL(showFinished()), this, SLOT(slotStopPlayback()));
-    connect(m_show, SIGNAL(stopped(quint32)), this, SLOT(slotShowStopped()));
+    connect(m_show, SIGNAL(timeChanged(quint32)), this, SLOT(slotUpdateTimeAndCursor(quint32)), Qt::UniqueConnection);
+    connect(m_show, SIGNAL(showFinished()), this, SLOT(slotStopPlayback()), Qt::UniqueConnection);
+    connect(m_show, SIGNAL(stopped(quint32)), this, SLOT(slotShowStopped()), Qt::UniqueConnection);
 
     Track *firstTrack = NULL;
 
@@ -1906,6 +2473,8 @@ void ShowManager::updateMultiTrackView()
             }
         }
     }
+    m_showview->updateSharedCounts();
+
     /** Set first track active */
     if (firstTrack != NULL)
     {
