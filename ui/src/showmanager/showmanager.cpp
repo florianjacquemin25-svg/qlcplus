@@ -37,6 +37,7 @@
 #include "audioplugincache.h"
 #include "rgbmatrixeditor.h"
 #include "multitrackview.h"
+#include "reapersync.h"
 #include "chasereditor.h"
 #include "audioeditor.h"
 #include "efxeditor.h"
@@ -83,6 +84,9 @@ ShowManager::ShowManager(QWidget* parent, Doc* doc)
     , m_snapGridAction(NULL)
     , m_stopAction(NULL)
     , m_playAction(NULL)
+    , m_syncAction(NULL)
+    , m_syncConfigAction(NULL)
+    , m_reaperSync(NULL)
 {
     Q_ASSERT(s_instance == NULL);
     s_instance = this;
@@ -165,6 +169,10 @@ ShowManager::ShowManager(QWidget* parent, Doc* doc)
         m_vsplitter->restoreState(var2.toByteArray());
     else
         m_vsplitter->setSizes(QList <int> () << int(this->width() / 2) << int(this->width() / 2));
+
+    // restore the Reaper Sync state of the previous session
+    if (settings.value("reapersync/enabled", false).toBool())
+        m_syncAction->setChecked(true);
 }
 
 ShowManager::~ShowManager()
@@ -286,6 +294,17 @@ void ShowManager::initActions()
     m_playAction->setShortcut(QKeySequence("SPACE"));
     connect(m_playAction, SIGNAL(triggered(bool)),
             this, SLOT(slotStartPlayback()));
+
+    m_syncAction = new QAction(tr("Reaper Sync"), this);
+    m_syncAction->setCheckable(true);
+    m_syncAction->setToolTip(tr("Follow REAPER transport and position (OSC)"));
+    connect(m_syncAction, SIGNAL(toggled(bool)),
+            this, SLOT(slotSyncToggled(bool)));
+
+    m_syncConfigAction = new QAction(tr("Sync..."), this);
+    m_syncConfigAction->setToolTip(tr("Reaper Sync settings (UDP port, offset)"));
+    connect(m_syncConfigAction, SIGNAL(triggered(bool)),
+            this, SLOT(slotSyncConfig()));
 }
 
 void ShowManager::initToolbar()
@@ -334,6 +353,9 @@ void ShowManager::initToolbar()
 
     m_toolbar->addAction(m_stopAction);
     m_toolbar->addAction(m_playAction);
+    m_toolbar->addSeparator();
+    m_toolbar->addAction(m_syncAction);
+    m_toolbar->addAction(m_syncConfigAction);
 
     /* Create an empty widget between help items to flush them to the right */
     QWidget* widget = new QWidget(this);
@@ -1235,6 +1257,179 @@ void ShowManager::slotStartPlayback()
 void ShowManager::slotShowStopped()
 {
     slotUpdateTime(m_showview->getTimeFromCursor());
+}
+
+/*********************************************************************
+ * Reaper sync
+ *********************************************************************/
+
+#define SETTINGS_SYNC_ENABLED "reapersync/enabled"
+#define SETTINGS_SYNC_PORT    "reapersync/port"
+#define SETTINGS_SYNC_OFFSET  "reapersync/offsetms"
+
+// If the Show position differs from REAPER's by more than this, the Show
+// is repositioned. Below it, the Show just keeps running on its own clock
+// (so a normal playback is never interrupted).
+#define SYNC_DRIFT_THRESHOLD_MS 120
+// Minimum delay between two repositionings, to stay calm while scrubbing
+#define SYNC_MIN_RESTART_INTERVAL_MS 400
+
+void ShowManager::slotSyncToggled(bool enable)
+{
+    QSettings settings;
+
+    if (enable)
+    {
+        if (m_reaperSync == NULL)
+        {
+            m_reaperSync = new ReaperSync(this);
+            connect(m_reaperSync, SIGNAL(transportPlay(quint32)),
+                    this, SLOT(slotReaperPlay(quint32)));
+            connect(m_reaperSync, SIGNAL(transportStop()),
+                    this, SLOT(slotReaperStop()));
+            connect(m_reaperSync, SIGNAL(position(quint32)),
+                    this, SLOT(slotReaperPosition(quint32)));
+        }
+
+        int port = settings.value(SETTINGS_SYNC_PORT, 7700).toInt();
+        if (port < 1 || port > 65535)
+            port = 7700;
+
+        if (m_reaperSync->start(quint16(port)) == false)
+        {
+            QMessageBox::warning(this, tr("Reaper Sync"),
+                                 tr("Cannot listen on UDP port %1. Is another program using it?").arg(port));
+            m_syncAction->blockSignals(true);
+            m_syncAction->setChecked(false);
+            m_syncAction->blockSignals(false);
+            return;
+        }
+        settings.setValue(SETTINGS_SYNC_ENABLED, true);
+        m_syncAction->setToolTip(tr("Reaper Sync active on UDP port %1").arg(port));
+    }
+    else
+    {
+        if (m_reaperSync != NULL)
+            m_reaperSync->stop();
+        settings.setValue(SETTINGS_SYNC_ENABLED, false);
+        m_syncAction->setToolTip(tr("Follow REAPER transport and position (OSC)"));
+    }
+}
+
+void ShowManager::slotSyncConfig()
+{
+    QSettings settings;
+    bool ok = false;
+
+    int port = QInputDialog::getInt(this, tr("Reaper Sync"),
+                                    tr("UDP port to listen on (set the same in REAPER):"),
+                                    settings.value(SETTINGS_SYNC_PORT, 7700).toInt(),
+                                    1024, 65535, 1, &ok);
+    if (ok == false)
+        return;
+
+    int offset = QInputDialog::getInt(this, tr("Reaper Sync"),
+                                      tr("Offset in milliseconds (positive = lights earlier, negative = later):"),
+                                      settings.value(SETTINGS_SYNC_OFFSET, 0).toInt(),
+                                      -2000, 2000, 5, &ok);
+    if (ok == false)
+        return;
+
+    settings.setValue(SETTINGS_SYNC_PORT, port);
+    settings.setValue(SETTINGS_SYNC_OFFSET, offset);
+
+    // apply the new port right away if sync is active
+    if (m_syncAction->isChecked())
+    {
+        m_syncAction->setChecked(false);
+        m_syncAction->setChecked(true);
+    }
+}
+
+quint32 ShowManager::syncApplyOffset(quint32 ms) const
+{
+    QSettings settings;
+    qint64 v = qint64(ms) + settings.value(SETTINGS_SYNC_OFFSET, 0).toInt();
+    return v < 0 ? 0 : quint32(v);
+}
+
+void ShowManager::syncStartShowAt(quint32 ms)
+{
+    if (m_show == NULL)
+        return;
+
+    if (m_show->isRunning())
+    {
+        m_show->stop(functionParent());
+        m_show->stopAndWait();
+    }
+
+    cursorMovedDuringPause = false;
+    m_show->start(m_doc->masterTimer(), functionParent(), ms);
+    m_playAction->setIcon(QIcon(":/player_pause.png"));
+    m_syncLastRestart.restart();
+}
+
+void ShowManager::slotReaperPlay(quint32 ms)
+{
+    if (m_showsCombo->count() == 0 || m_show == NULL)
+        return;
+
+    quint32 target = syncApplyOffset(ms);
+    if (target < m_show->totalDuration())
+        syncStartShowAt(target);
+}
+
+void ShowManager::slotReaperStop()
+{
+    if (m_show != NULL && m_show->isRunning())
+    {
+        m_show->stop(functionParent());
+        m_playAction->setIcon(QIcon(":/player_play.png"));
+    }
+}
+
+void ShowManager::slotReaperPosition(quint32 ms)
+{
+    if (m_show == NULL || m_reaperSync == NULL)
+        return;
+
+    quint32 target = syncApplyOffset(ms);
+
+    if (m_show->isRunning() == false)
+    {
+        if (m_reaperSync->isPlaying())
+        {
+            // REAPER plays but the show is not running (e.g. the play
+            // message was missed): join in. Never when the position is past
+            // the end of the Show (it would stop immediately and be
+            // restarted at every message), and never faster than once a second
+            if (target < m_show->totalDuration() &&
+                (m_syncLastRestart.isValid() == false ||
+                 m_syncLastRestart.elapsed() > 1000))
+                syncStartShowAt(target);
+        }
+        else
+        {
+            // keep the cursor aligned, so that a manual Play starts at the
+            // same place as REAPER
+            m_showview->moveCursor(target);
+        }
+        return;
+    }
+
+    if (m_reaperSync->isPlaying() == false)
+        return;
+
+    quint32 current = m_showview->getTimeFromCursor();
+    quint32 diff = current > target ? current - target : target - current;
+
+    if (diff > SYNC_DRIFT_THRESHOLD_MS && target < m_show->totalDuration() &&
+        (m_syncLastRestart.isValid() == false ||
+         m_syncLastRestart.elapsed() > SYNC_MIN_RESTART_INTERVAL_MS))
+    {
+        syncStartShowAt(target);
+    }
 }
 
 void ShowManager::slotTimeDivisionTypeChanged(int idx)

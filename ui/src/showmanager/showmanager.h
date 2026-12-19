@@ -23,6 +23,7 @@
 #include <QGraphicsView>
 #include <QWidget>
 #include <QList>
+#include <QElapsedTimer>
 
 #include "multitrackview.h"
 #include "sequenceitem.h"
@@ -31,6 +32,7 @@
 #include "show.h"
 #include "doc.h"
 
+class ReaperSync;
 class QComboBox;
 class QCheckBox;
 class QSplitter;
@@ -136,6 +138,8 @@ private:
     QAction *m_snapGridAction;
     QAction *m_stopAction;
     QAction *m_playAction;
+    QAction *m_syncAction;
+    QAction *m_syncConfigAction;
     QComboBox *m_timeDivisionCombo;
     QSpinBox *m_bpmField;
 
@@ -163,6 +167,25 @@ protected slots:
     void slotStopPlayback();
     void slotStartPlayback();
     void slotShowStopped();
+
+    /*********************************************************************
+     * Reaper sync (follows REAPER transport/position through OSC)
+     *********************************************************************/
+protected slots:
+    void slotSyncToggled(bool enable);
+    void slotSyncConfig();
+    void slotReaperPlay(quint32 ms);
+    void slotReaperStop();
+    void slotReaperPosition(quint32 ms);
+
+protected:
+    /** (Re)start the current Show at the given position, in ms */
+    void syncStartShowAt(quint32 ms);
+    quint32 syncApplyOffset(quint32 ms) const;
+
+private:
+    ReaperSync *m_reaperSync;
+    QElapsedTimer m_syncLastRestart;
 
     /*********************************************************************
      * Time division
