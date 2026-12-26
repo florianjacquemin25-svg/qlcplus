@@ -2,9 +2,9 @@ set(module_name "qlcplusui")
 
 include(../../variables.cmake)
 
-set(TS_FILES 
+set(TS_FILES
     qlcplus_fi_FI.ts
-    qlcplus_fr_FR.ts  
+    qlcplus_fr_FR.ts
     qlcplus_es_ES.ts
     qlcplus_de_DE.ts
     qlcplus_it_IT.ts
@@ -91,6 +91,7 @@ add_library(${module_name}
     showmanager/headeritems.cpp showmanager/headeritems.h
     showmanager/multitrackview.cpp showmanager/multitrackview.h
     showmanager/reapersync.cpp showmanager/reapersync.h
+    showmanager/remotecontrol.cpp showmanager/remotecontrol.h
     showmanager/rgbmatrixitem.cpp showmanager/rgbmatrixitem.h
     showmanager/sequenceitem.cpp showmanager/sequenceitem.h
     showmanager/showeditor.cpp showmanager/showeditor.h showmanager/showeditor.ui
@@ -161,8 +162,8 @@ target_include_directories(${module_name} PUBLIC
 target_link_libraries(${module_name} PUBLIC
     Qt${QT_MAJOR_VERSION}::Core
     Qt${QT_MAJOR_VERSION}::Gui
-    Qt${QT_MAJOR_VERSION}::Network
     Qt${QT_MAJOR_VERSION}::Multimedia
+    Qt${QT_MAJOR_VERSION}::Network
     Qt${QT_MAJOR_VERSION}::MultimediaWidgets
     Qt${QT_MAJOR_VERSION}::Widgets
     qlcplusengine

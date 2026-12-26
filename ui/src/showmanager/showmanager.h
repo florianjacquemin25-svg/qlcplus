@@ -35,6 +35,7 @@
 #include "doc.h"
 
 class ReaperSync;
+class RemoteControl;
 class QComboBox;
 class QCheckBox;
 class QSplitter;
@@ -59,6 +60,12 @@ class ShowManager final : public QWidget
 public:
     ShowManager(QWidget* parent, Doc* doc);
     ~ShowManager();
+
+    /** Remote control entry points (Stream Deck, OSC...). 'what' is the
+     *  command without arguments, e.g. "edit/copy", "show/next", "clip/nudge" */
+    void remoteEdit(const QString &what, double arg);
+    int remoteSelectedCount() const;
+    bool remoteIsPlaying() const;
 
     /** Get the singleton instance */
     static ShowManager* instance();
@@ -205,6 +212,7 @@ protected:
 
 private:
     ReaperSync *m_reaperSync;
+    RemoteControl *m_remote;
     QElapsedTimer m_syncLastRestart;
 
     /** Description of a clip stored by the Copy action */

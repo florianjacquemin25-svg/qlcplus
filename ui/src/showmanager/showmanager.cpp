@@ -43,6 +43,7 @@
 #include "rgbmatrixeditor.h"
 #include "multitrackview.h"
 #include "reapersync.h"
+#include "remotecontrol.h"
 #include "chasereditor.h"
 #include "audioeditor.h"
 #include "efxeditor.h"
@@ -92,6 +93,7 @@ ShowManager::ShowManager(QWidget* parent, Doc* doc)
     , m_syncAction(NULL)
     , m_syncConfigAction(NULL)
     , m_reaperSync(NULL)
+    , m_remote(NULL)
     , m_clipBufferShowID(Function::invalidId())
     , m_selectAllAction(NULL)
 {
@@ -184,6 +186,18 @@ ShowManager::ShowManager(QWidget* parent, Doc* doc)
     // restore the Reaper Sync state of the previous session
     if (settings.value("reapersync/enabled", false).toBool())
         m_syncAction->setChecked(true);
+
+    // Remote control (Stream Deck...): local OSC port, on by default.
+    // QSettings: remote/enabled (bool) and remote/port (default 7701)
+    if (settings.value("remote/enabled", true).toBool())
+    {
+        int rport = settings.value("remote/port", 7701).toInt();
+        if (rport < 1 || rport > 65535)
+            rport = 7701;
+        m_remote = new RemoteControl(this);
+        if (m_remote->start(quint16(rport)) == false)
+            qWarning() << "[ShowManager] remote control disabled: UDP port" << rport << "unavailable";
+    }
 }
 
 ShowManager::~ShowManager()
@@ -1445,6 +1459,89 @@ void ShowManager::slotDelete()
             m_doc->setModified();
             updateMultiTrackView();
         }
+    }
+}
+
+int ShowManager::remoteSelectedCount() const
+{
+    return m_showview != NULL ? m_showview->getSelectedItems().count() : 0;
+}
+
+bool ShowManager::remoteIsPlaying() const
+{
+    return m_show != NULL && m_show->isRunning();
+}
+
+void ShowManager::remoteEdit(const QString &what, double arg)
+{
+    if (m_showview == NULL)
+        return;
+
+    if (what == "edit/copy")
+        slotCopy();
+    else if (what == "edit/paste")
+        slotPaste();
+    else if (what == "edit/delete")
+        slotDelete();
+    else if (what == "edit/selectall")
+        slotSelectAll();
+    else if (what == "edit/unique")
+    {
+        // only when exactly one shared clip is selected (the view is rebuilt)
+        QList<ShowItem *> sel = m_showview->getSelectedItems();
+        if (sel.count() == 1 && sel.first()->sharedCount() > 1)
+            slotMakeUnique(sel.first());
+    }
+    else if (what == "show/play")
+    {
+        if (remoteIsPlaying() == false)
+            slotStartPlayback();
+    }
+    else if (what == "show/stop")
+        slotStopPlayback();
+    else if (what == "show/toggle")
+    {
+        if (remoteIsPlaying())
+            slotStopPlayback();
+        else
+            slotStartPlayback();
+    }
+    else if (what == "show/next" || what == "show/prev")
+    {
+        if (m_showsCombo == NULL || m_showsCombo->count() == 0)
+            return;
+        int idx = m_showsCombo->currentIndex() + (what == "show/next" ? 1 : -1);
+        if (idx >= 0 && idx < m_showsCombo->count())
+            m_showsCombo->setCurrentIndex(idx);
+    }
+    else if (what == "clip/nudge")
+    {
+        // move the selected clips in time by 'arg' milliseconds
+        QList<ShowItem *> sel = m_showview->getSelectedItems();
+        if (sel.isEmpty() || arg == 0.0 || arg > 3600000.0 || arg < -3600000.0)
+            return;
+        qint64 delta = qint64(arg);
+        foreach (ShowItem *it, sel)
+        {
+            if (it->isLocked())
+                continue;
+            qint64 st = it->getStartTime();
+            if (st + delta < 0)
+                delta = -st; // nobody goes before the timeline start
+        }
+        if (delta == 0)
+            return;
+        foreach (ShowItem *it, sel)
+        {
+            if (it->isLocked())
+                continue;
+            quint32 ns = quint32(qint64(it->getStartTime()) + delta);
+            it->setStartTime(ns);
+            it->setPos(m_showview->getPositionFromTime(ns) + 2,
+                       it->y());
+        }
+        m_showview->scene()->update();
+        m_doc->setModified();
     }
 }
 

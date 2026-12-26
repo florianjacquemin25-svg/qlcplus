@@ -60,6 +60,21 @@ public:
     SceneEditor(QWidget* parent, Scene* scene, Doc* doc, bool applyValues);
     ~SceneEditor();
 
+    /** Remote control (Stream Deck, OSC...):
+     *  set a channel (0-based index) on the current fixture tab, or on every
+     *  fixture of the Scene. Linked fixtures follow as usual. */
+    void remoteSetChannel(quint32 channel, uchar value, bool allFixtures);
+    /** Link every fixture of the Scene together (or unlink), without dialog */
+    void remoteLinkAll(bool on);
+    bool remoteIsLinked() const;
+    /** Select a fixture tab: absolute = 1-based index (0 = use relative, +1/-1) */
+    void remoteSelectFixture(int absolute, int relative);
+    /** 1-based index of the current fixture tab (0 if none) and how many there are */
+    int remoteFixtureIndex() const;
+    int remoteFixtureCount() const;
+    /** Name of the fixture of the current tab (empty if none) */
+    QString remoteFixtureName() const;
+
 public slots:
     void slotFunctionManagerActive(bool active);
     void slotSetSceneValues(QList <SceneValue>&);
@@ -75,6 +90,7 @@ private:
 private:
     void init(bool applyValues);
     void setSceneValue(const SceneValue& scv);
+
     SceneUiState * sceneUiState();
 
 private:

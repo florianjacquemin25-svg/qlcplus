@@ -415,6 +415,104 @@ void SceneEditor::setSceneValue(const SceneValue& scv)
 }
 
 
+void SceneEditor::remoteSetChannel(quint32 channel, uchar value, bool allFixtures)
+{
+    if (m_initFinished == false)
+        return;
+
+    QList<quint32> targets;
+    if (allFixtures == false && m_tabViewAction->isChecked())
+    {
+        int idx = m_tab->currentIndex();
+        if (idx >= m_fixtureFirstTabIndex)
+        {
+            FixtureConsole *cur = fixtureConsoleTab(idx);
+            if (cur != NULL)
+                targets << cur->fixture();
+        }
+    }
+    if (targets.isEmpty())
+        targets = m_consoleList.keys(); // "all" or no fixture tab selected
+
+    foreach (quint32 id, targets)
+    {
+        FixtureConsole *fc = m_consoleList.value(id, NULL);
+        Fixture *fxi = m_doc->fixture(id);
+        if (fc == NULL || fxi == NULL || channel >= fxi->channels())
+            continue;
+        fc->setSceneValue(SceneValue(id, channel, value));
+    }
+}
+
+void SceneEditor::remoteLinkAll(bool on)
+{
+    if (on == false)
+    {
+        m_linkedFixtures.clear();
+    }
+    else
+    {
+        if (m_consoleList.count() < 2)
+            return;
+        m_linkedFixtures = m_consoleList.keys();
+    }
+    m_linkAction->blockSignals(true);
+    m_linkAction->setChecked(on);
+    m_linkAction->blockSignals(false);
+    updateLinkedTabs();
+}
+
+void SceneEditor::remoteSelectFixture(int absolute, int relative)
+{
+    if (m_tabViewAction->isChecked() == false)
+        return;
+    int count = m_tab->count() - m_fixtureFirstTabIndex;
+    if (count <= 0)
+        return;
+    int cur = m_tab->currentIndex() - m_fixtureFirstTabIndex; // < 0 on the General tab
+    int idx;
+    if (absolute > 0)
+        idx = absolute - 1;
+    else if (cur < 0)
+        idx = relative > 0 ? 0 : count - 1;
+    else
+        idx = (cur + relative + count) % count;
+    if (idx < 0 || idx >= count)
+        return;
+    m_tab->setCurrentIndex(m_fixtureFirstTabIndex + idx);
+}
+
+int SceneEditor::remoteFixtureCount() const
+{
+    if (m_tabViewAction->isChecked() == false)
+        return 0;
+    return qMax(0, m_tab->count() - m_fixtureFirstTabIndex);
+}
+
+int SceneEditor::remoteFixtureIndex() const
+{
+    if (m_tabViewAction->isChecked() == false)
+        return 0;
+    int cur = m_tab->currentIndex() - m_fixtureFirstTabIndex;
+    return (cur >= 0 && cur < remoteFixtureCount()) ? cur + 1 : 0;
+}
+
+QString SceneEditor::remoteFixtureName() const
+{
+    if (remoteFixtureIndex() == 0)
+        return QString();
+    FixtureConsole *fc = fixtureConsoleTab(m_tab->currentIndex());
+    if (fc == NULL)
+        return QString();
+    Fixture *fxi = m_doc->fixture(fc->fixture());
+    return fxi != NULL ? fxi->name() : QString();
+}
+
+bool SceneEditor::remoteIsLinked() const
+{
+    return m_linkedFixtures.count() > 1;
+}
+
 void SceneEditor::setBlindModeEnabled(bool active)
 {
     m_blindAction->setChecked(active);
