@@ -1,6 +1,6 @@
 set(module_name "qlcplusui")
 
-include(../../variables.cmake)
+include(../../variables.cmake) 
 
 set(TS_FILES
     qlcplus_fi_FI.ts
